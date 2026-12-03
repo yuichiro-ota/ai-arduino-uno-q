@@ -426,7 +426,8 @@
     ros.pub('/ritsu/follow', 'std_msgs/String', { data: JSON.stringify({ on: follow.checked, sec: 300 }) }));
   const FOLLOW_STATE = { find: 'ついていく人を探している', forward: 'ついていっている', near: '近いので待っている',
                          turn: '人の方へ向き直している', left: '左へよけている', right: '右へよけている',
-                         wait: '間がふさがっているので待っている', lost: '見失ったので待っている' };
+                         wait: '間がふさがっているので待っている', lost: '見失ったので待っている',
+                         search: '見失った人を回って探している' };
   let baseAt = 0;
   ros.sub('/ritsu/base_status', 'std_msgs/String', m => {
     const st = parse(m.data);

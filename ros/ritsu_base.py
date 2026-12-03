@@ -33,7 +33,10 @@ arduino-router(Linux 側の Bridge の仲立ち)経由で送る。エンコー�
   /ritsu/follow     std_msgs/String  JSON {"on":true, "sec":300}  フォローモード: カメラのノードが追う人(/ritsu/follow_target)の方を
                     向きながら、FOLLOW_DIST 離れてついていく(近ければ止まる。後ろは見えないので下がらない)。
                     人との間に障害物があれば、Jev と同じ形の判断(follow_decide)で空いている側へ横に動いてよけ、両側とも
-                    塞がっていれば待つ。見失ったらその場で待ち、FOLLOW_LOST_SEC 見つからなければやめる。
+                    塞がっていれば待つ。待つのが続いたら、待つ(WAIT)・声をかける(CALL)・やめる(GIVEUP)を LLM に選ばせる
+                    (FOLLOW_BLOCK_EVERY 秒ごと)。見失ったら、その場で待つ(WAIT)か、左右どちらへ回って探すか(LEFT / RIGHT)を
+                    LLM に選ばせ(最後に見えた向き・見失う前の動きを渡す)、FOLLOW_LOST_SEC 見つからなければやめる。
+                    LLM が遅い・使えないときは決まりごと(1回だけ声をかけて待つ / 最後に見えた側・動いていた側を探す)
                     sec 秒・「止まって」・/cmd_vel(手の操作)・おさんぽを始める・カメラの知らせが途切れたらやめる
   /ritsu/follow_target  std_msgs/String  JSON {"x","d","face","lost","obstacle"} ついていく人の位置(カメラのノードが出す)
   /ritsu/obstacle   std_msgs/String  JSON {"front","left","right"} 前方の障害物までの距離 [m](カメラのノードが出す)
@@ -45,14 +48,14 @@ arduino-router(Linux 側の Bridge の仲立ち)経由で送る。エンコー�
                                                 "obstacle":{"front","left","right"} or null, "blocked":bool,
                                                 "walk":"forward"|"left"|"right"|"person"|"think" or null(おさんぽ中の動き。
                                                 think は正面が塞がって次の向きを LLM に聞いている),
-                                                "follow":"find"|"forward"|"near"|"turn"|"left"|"right"|"wait"|"lost" or null,
+                                                "follow":"find"|"forward"|"near"|"turn"|"left"|"right"|"wait"|"lost"|"search" or null,
                                                 "follow_dist": ついていく人までの距離 [m] or null}
   /ritsu/base_event   std_msgs/String  JSON {"type":"blocked","by":"move"|"manual"|"walk","dist":0.32,"free":"left"|"right"|null}
                       前に進もうとして障害物で止めたとき(画面の律が知らせる)。free は空いている側(両方なら広い方)
                       JSON {"type":"walk","state":"start"|"stop","why":"time"|"stop"|"manual"|"camera"|"off"} おさんぽの始まり・終わり
-                      JSON {"type":"follow","state":"start"|"stop","why":"time"|"stop"|"manual"|"camera"|"off"|"walk"|"nobody"|"lost"}
-                      フォローの始まり・終わり(nobody: ついていく人が見つからない / lost: 見失った)
-                      by が "follow" の blocked は、フォロー中に人との間が両側とも塞がって待っているとき
+                      JSON {"type":"follow","state":"start"|"stop","why":"time"|"stop"|"manual"|"camera"|"off"|"walk"|"nobody"|"lost"|"blocked"}
+                      フォローの始まり・終わり(nobody: ついていく人が見つからない / lost: 見失った / blocked: 塞がって待つのをやめた)
+                      by が "follow" の blocked は、フォロー中に人との間が両側とも塞がって待っていて、声をかける(CALL)と決めたとき
 発行(ほかに): /ritsu/follow {"on":false}  フォローをやめたとき(カメラのノードも追うのをやめる)
                     enc_b は向きを B相で読めている車輪(最初に少し回すと決まる)
 
@@ -74,10 +77,11 @@ arduino-router(Linux 側の Bridge の仲立ち)経由で送る。エンコー�
   WALK_CLEAR      おさんぽで、正面の物がこれより近くなったら向きを変える [m] (default 0.7)
   WALK_LLM        おさんぽの行き先を LLM に選ばせるか (default 1。0 なら決まりごとだけ)
   WALK_LLM_URL    LLM の問い合わせ先 (default http://127.0.0.1:8080/llm/v1/chat/completions。nginx が API キーを付ける)
-  WALK_LLM_MODEL  LiteLLM の model_name (default chat)
+  WALK_LLM_MODEL  LiteLLM の model_name (default chat。フォローも同じモデル)
   WALK_LLM_EVERY  広い所で行き先を選び直す間隔 [秒] (default 8)
   FOLLOW_DIST     フォローで人との間をこれだけあける [m] (default 0.7)
   FOLLOW_SPEED    フォローで前に進む速さの上限 [m/s] (default 0.15)
+  FOLLOW_LLM      フォローで塞がった・見失ったときにどうするかを LLM に選ばせるか (default 1。0 なら決まりごとだけ)
 """
 import json
 import math
@@ -157,6 +161,32 @@ FOLLOW_STALE_SEC = 1.0               # これより古い人の位置は使わ�
 FOLLOW_FIND_SEC = 5.0                # 始めてからこれだけ人が決まらなければやめる
 FOLLOW_LOST_SEC = 4.0                # 見失ってこれだけ見つからなければやめる
 FOLLOW_SEC_MAX = 600
+FOLLOW_LLM = os.environ.get("FOLLOW_LLM", "1") != "0"
+FOLLOW_BLOCK_ASK_SEC = 1.0           # 人との間が塞がって待つのがこれだけ続いたら、どうするか決める(一瞬の WAIT では聞かない)
+FOLLOW_BLOCK_EVERY = 6.0             # [秒] 待ち続けている間、これごとに決め直す
+FOLLOW_CALL_GAP = 15.0               # [秒] 声をかけてからこれだけは、もう一度声をかける(CALL)を選択肢に出さない
+FOLLOW_GIVEUP_SEC = 20.0             # [秒] これだけ待ったら、やめる(GIVEUP)も選択肢に出す
+FOLLOW_LOST_ASK_SEC = 1.0            # 見失ってこれだけたったら、どう探すか決める
+FOLLOW_SEARCH_DEG = 90               # 見失った人を探して回る角度の上限
+FOLLOW_LOST_SIDE_DEG = 20            # 決まりごと: 最後に見えた向きがこれより横なら、そちらへ回って探す
+FOLLOW_MOVE_DEG = 12                 # 見失う前に人がこれより横へ動いていたら「動いていた」とする
+FOLLOW_TRACK_SEC = 2.0               # 人の動きを見る長さ
+FOLLOW_BLOCK_PROMPT = """台車に乗ったロボット「律」がマスターについていっている。律とマスターの間に物があり、左右も塞がっていて進めない。
+次にどうするかを選択肢から1つだけ選んで答える。
+WAIT = その場で待つ(マスターが動けば、また追える) / CALL = マスターに「前がふさがっていて、ついていけません」と声をかける /
+GIVEUP = ついていくのをやめる
+選び方:
+- まだ声をかけていなくて、マスターが近づいてきていなければ CALL。
+- マスターが近づいてきている・声をかけたばかりなら WAIT。
+- 長く待っても何も変わらないときだけ GIVEUP。
+- 選択肢に無いものは答えない。"""
+FOLLOW_LOST_PROMPT = """台車に乗ったロボット「律」がマスターについていっていたが、見失った。どう探すかを選択肢から1つだけ選んで答える。
+律のカメラが見えるのは、正面から左右に45度くらいまで。
+WAIT = その場で待つ / LEFT = その場で左へ回って探す / RIGHT = その場で右へ回って探す
+選び方:
+- 見える範囲の端の近くで消えた・横へ動いていたなら、その向きへ回る。
+- 正面の近くで消えて、横へ動いていなかったなら、物の陰に隠れただけかもしれないので WAIT。
+- 選択肢に無いものは答えない。"""
 MOVE_ACTIONS = {"forward": (MOVE_SPEED, 0.0), "back": (-MOVE_SPEED, 0.0),
                 "left": (0.0, MOVE_TURN_SPEED), "right": (0.0, -MOVE_TURN_SPEED)}
 RATE_HZ = 20
@@ -407,13 +437,13 @@ def main():
         lines.append("選択肢: " + " / ".join(choices))
         return "\n".join(lines)
 
-    def walk_llm(req, text):
+    def llm_call(req, prompt, text):
         """別のスレッドで LLM に聞く(台車の制御を止めないように)。答えは req に入れる"""
         try:
             body = json.dumps({
-                "model": WALK_LLM_MODEL, "temperature": 0.7, "max_tokens": 12,
-                "messages": [{"role": "system", "content": WALK_PROMPT}, {"role": "user", "content": text}],
-                "response_format": {"type": "json_schema", "json_schema": {"name": "walk", "schema": {
+                "model": WALK_LLM_MODEL, "temperature": req["temp"], "max_tokens": 12,
+                "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "choice", "schema": {
                     "type": "object", "properties": {"action": {"type": "string", "enum": req["choices"]}},
                     "required": ["action"]}}},
             }, ensure_ascii=False).encode()
@@ -429,17 +459,17 @@ def main():
             req["sec"] = time.monotonic() - req["at"]
             req["done"] = True
 
-    def walk_ask(kind, o, w):
-        """次の動きを LLM に聞き始める。選ぶ余地が無い・LLM を使わない・休んでいるときは None(決まりごとで決める)"""
-        choices = walk_choices(o, kind == "blocked")
-        if not WALK_LLM or len(choices) < 2 or time.monotonic() < st["llm_rest"]:
+    def llm_ask(use, kind, choices, prompt, situation, temp=0.7):
+        """LLM に選択肢から1つ選ばせ始める。選ぶ余地が無い・LLM を使わない・休んでいるときは None(決まりごとで決める)。
+        situation は今の様子の文章を作る関数(使うときだけ作る)"""
+        if not use or len(choices) < 2 or time.monotonic() < st["llm_rest"]:
             return None
         req = {"kind": kind, "choices": choices, "at": time.monotonic(), "done": False, "result": None,
-               "error": None, "down": False, "sec": 0.0}
-        threading.Thread(target=walk_llm, args=(req, walk_situation(o, w, choices)), daemon=True).start()
+               "error": None, "down": False, "sec": 0.0, "temp": temp}
+        threading.Thread(target=llm_call, args=(req, prompt, situation()), daemon=True).start()
         return req
 
-    def walk_answer(req, fallback):
+    def llm_answer(req, fallback, who):
         """(答え, どう決めたか)。LLM がまだ考えている間は None。遅い・失敗したら fallback(決まりごと)"""
         if req is None:
             return fallback, "決まりごと"
@@ -448,11 +478,19 @@ def main():
         if req["done"]:
             if req["down"]:
                 st["llm_rest"] = time.monotonic() + WALK_LLM_REST_SEC
-                node.get_logger().warn(f"おさんぽ: LLM が使えない({req['error']})。{WALK_LLM_REST_SEC}秒は決まりごとで歩く")
+                node.get_logger().warn(f"{who}: LLM が使えない({req['error']})。{WALK_LLM_REST_SEC}秒は決まりごとで動く")
             return fallback, f"決まりごと({req['error']})"
         if time.monotonic() - req["at"] > WALK_LLM_TIMEOUT:
             return fallback, "決まりごと(LLM が時間切れ)"
         return None
+
+    def walk_ask(kind, o, w):
+        """おさんぽの次の動きを LLM に聞き始める(None なら決まりごと)"""
+        choices = walk_choices(o, kind == "blocked")
+        return llm_ask(WALK_LLM, kind, choices, WALK_PROMPT, lambda: walk_situation(o, w, choices))
+
+    def walk_answer(req, fallback):
+        return llm_answer(req, fallback, "おさんぽ")
 
     def walk_apply(ans, o, kind):
         """選んだ動きを始める"""
@@ -557,7 +595,8 @@ def main():
         if st["walk"]:
             stop_walk("follow")
         now = time.monotonic()
-        st["follow"] = {"until": now + sec, "since": now, "seen": 0.0, "act": "find", "waiting": False}
+        st["follow"] = {"until": now + sec, "since": now, "seen": 0.0, "act": "find", "block": None, "lost": None,
+                        "track": [], "last": None}
         st["target"] = None
         st["move"] = st["turn"] = None
         node.get_logger().info(f"フォロー: 始める({sec:.0f}秒)")
@@ -594,6 +633,140 @@ def main():
             return "RIGHT" if t[0] > 0 else "LEFT"
         return open_[0].upper() if open_ else "WAIT"
 
+    def deg_text(a):
+        """右への角度 [度] を言葉に"""
+        return "正面" if abs(a) < 5 else f"{'右' if a > 0 else '左'}に{abs(a):.0f}度"
+
+    def obstacle_lines(o, names=(("front", "前"), ("left", "左"), ("right", "右"))):
+        return [f"{name}: {o[k]:.1f}m 先に物がある" if o.get(k) is not None else f"{name}: 物は見えない(空いている)"
+                for k, name in names]
+
+    def follow_track(f, x, d, at):
+        """人の動きを覚える(見失ったとき・待っているときに LLM へ渡す)。向きは台車が回った分を足した部屋の中の向き"""
+        f["last"] = (x, d, st["th"])
+        tr = f["track"]
+        if tr and tr[-1][0] == at:
+            return                       # 同じ知らせ(カメラは数 fps)
+        tr.append((at, math.degrees(st["th"]) - math.degrees(math.atan2(x, d)), math.hypot(x, d)))
+        while tr and tr[0][0] < at - FOLLOW_TRACK_SEC:
+            tr.pop(0)
+
+    def follow_motion(f):
+        """少し前からの人の動き (左へ動いた角度 [度], 近づいた距離 [m])"""
+        tr = f["track"]
+        if len(tr) < 2:
+            return 0.0, 0.0
+        return tr[-1][1] - tr[0][1], tr[0][2] - tr[-1][2]
+
+    def motion_text(f):
+        side, closer = follow_motion(f)
+        s = [f"{'左' if side > 0 else '右'}へ動いていた({abs(side):.0f}度)"] if abs(side) >= FOLLOW_MOVE_DEG else []
+        if abs(closer) >= 0.2:
+            s.append("近づいてきていた" if closer > 0 else "離れていっていた")
+        return "、".join(s) or "ほとんど動いていなかった"
+
+    def follow_block_situation(f, t, b, choices, now):
+        """人との間が塞がって待っているときの様子(LLM に渡す)"""
+        x, d = t["pos"]
+        lines = [f"マスター: {deg_text(math.degrees(math.atan2(x, d)))}、{math.hypot(x, d):.1f}m 先"]
+        lines += obstacle_lines(t["obstacle"], (("front", "マスターとの間の正面"), ("left", "左"), ("right", "右")))
+        lines.append(f"マスターのこの2秒の動き: {motion_text(f)}")
+        lines.append(f"待っている時間: {now - b['since']:.0f}秒")
+        lines.append("声をかけた: " + (f"{now - b['called']:.0f}秒前({b['calls']}回)" if b["calls"] else "まだ"))
+        lines.append("最近選んだ動き: " + (", ".join(b["hist"]) or "まだない"))
+        lines.append("選択肢: " + " / ".join(choices))
+        return "\n".join(lines)
+
+    def follow_block(f, t, now):
+        """人との間が両側とも塞がって待っているとき、待つ・声をかける・やめるを選ぶ。やめたら False"""
+        b = f["block"]
+        if not b:
+            b = f["block"] = {"since": now, "next": now + FOLLOW_BLOCK_ASK_SEC, "req": None, "asking": False,
+                              "choices": [], "calls": 0, "called": -1e9, "hist": []}
+        if not b["asking"]:
+            if now < b["next"]:
+                return True
+            choices = ["WAIT"] + (["CALL"] if now - b["called"] >= FOLLOW_CALL_GAP else []) + (
+                ["GIVEUP"] if now - b["since"] >= FOLLOW_GIVEUP_SEC else [])
+            b["asking"], b["choices"] = True, choices
+            b["req"] = llm_ask(FOLLOW_LLM, "block", choices, FOLLOW_BLOCK_PROMPT,
+                               lambda: follow_block_situation(f, t, b, choices, now), temp=0.3)
+        rule = "CALL" if "CALL" in b["choices"] and not b["calls"] else "WAIT"   # 今までどおり: 1回だけ知らせて待つ
+        ans = llm_answer(b["req"], rule, "フォロー")
+        if ans is None:
+            return True                  # 考えている間も止まって待っている
+        act, how = ans
+        b["asking"], b["next"], b["hist"] = False, now + FOLLOW_BLOCK_EVERY, (b["hist"] + [act])[-4:]
+        node.get_logger().info(f"フォロー: 人との間が塞がって {now - b['since']:.0f}秒 → {act} ({how})")
+        if act == "CALL":
+            b["calls"], b["called"], st["blocked_said"] = b["calls"] + 1, now, now
+            event({"type": "blocked", "by": "follow", "dist": t["obstacle"]["front"], "free": None})
+        elif act == "GIVEUP":
+            stop_follow("blocked")
+            return False
+        return True
+
+    def follow_lost_where(f):
+        """最後に見えた人の (今の向きから見た右への角度 [度], 距離 [m])。見失ってから台車が回った分をずらす"""
+        x, d, th = f["last"]
+        return math.degrees(math.atan2(x, d)) + math.degrees(st["th"] - th), math.hypot(x, d)
+
+    def follow_lost_rule(f):
+        """見失ったときの決まりごと: 最後に見えた向きが横ならそちら、横へ動いていたらそちら、どちらでもなければ待つ"""
+        a, _ = follow_lost_where(f)
+        side, _ = follow_motion(f)
+        if abs(a) >= FOLLOW_LOST_SIDE_DEG:
+            return "RIGHT" if a > 0 else "LEFT"
+        if abs(side) >= FOLLOW_MOVE_DEG:
+            return "LEFT" if side > 0 else "RIGHT"
+        return "WAIT"
+
+    def follow_lost_situation(f, now):
+        a, dist = follow_lost_where(f)
+        lines = [f"最後に見えた場所(今の向きから見て): {deg_text(a)}、{dist:.1f}m 先",
+                 f"見失う前の動き: {motion_text(f)}", f"見失ってから: {now - f['seen']:.1f}秒"]
+        lines += obstacle_lines(obstacle_now() or {})
+        lines.append("選択肢: WAIT / LEFT / RIGHT")
+        return "\n".join(lines)
+
+    def follow_lost(f, now):
+        """見失ったときの (vx, vy, wz)。待つか、その場で回って探すかを選ぶ。見つからずにやめたら None"""
+        L = f["lost"]
+        if not L:
+            L = f["lost"] = {"req": None, "asking": False, "act": None, "until": None}
+        if L["act"] is None:
+            if now - f["seen"] < FOLLOW_LOST_ASK_SEC:
+                f["act"] = "lost"
+                return 0.0, 0.0, 0.0
+            if not L["asking"]:
+                L["asking"] = True
+                L["req"] = llm_ask(FOLLOW_LLM, "lost", ["WAIT", "LEFT", "RIGHT"], FOLLOW_LOST_PROMPT,
+                                   lambda: follow_lost_situation(f, now), temp=0.3)
+            ans = llm_answer(L["req"], follow_lost_rule(f), "フォロー")
+            if ans is None:
+                f["act"] = "lost"
+                return 0.0, 0.0, 0.0
+            act, how = ans
+            a, dist = follow_lost_where(f)
+            node.get_logger().info(f"フォロー: 見失った(最後は {deg_text(a)} {dist:.1f}m・{motion_text(f)}) → {act} ({how})")
+            L["act"] = act
+            if act == "WAIT":
+                L["until"] = now + FOLLOW_LOST_SEC
+            else:
+                L.update(th=st["th"], dir=(1.0 if act == "LEFT" else -1.0) * TURN_SIGN,
+                         turn_until=now + math.radians(FOLLOW_SEARCH_DEG) / SEARCH_SPEED + 2)
+        if L["until"] is None:           # その場で回って探している(見つかればカメラのノードが追い直す)
+            if abs(math.degrees(st["th"] - L["th"])) < FOLLOW_SEARCH_DEG and now < L["turn_until"]:
+                f["act"] = "search"
+                return 0.0, 0.0, SEARCH_SPEED * L["dir"]
+            node.get_logger().info(f"フォロー: {FOLLOW_SEARCH_DEG}度回っても見つからない。少し待つ")
+            L["until"] = now + FOLLOW_LOST_SEC
+        if now > L["until"]:
+            stop_follow("lost")
+            return None
+        f["act"] = "lost"
+        return 0.0, 0.0, 0.0
+
     def follow_cmd():
         """フォロー中の (vx, vy, wz)。やめたら None"""
         f, t, now = st["follow"], st["target"], time.monotonic()
@@ -614,16 +787,17 @@ def main():
                     stop_follow("nobody")
                     return None
                 f["act"] = "find"
-            elif now - f["seen"] > FOLLOW_LOST_SEC:
-                stop_follow("lost")
-                return None
             else:
-                f["act"] = "lost"        # その場で待つ(人が戻ってくる・カメラが見つけ直す)
+                return follow_lost(f, now)   # 待つか、回って探す(人が戻ってくる・カメラが見つけ直す)
             return 0.0, 0.0, 0.0
         if not f["seen"]:
             node.get_logger().info(f"フォロー: ついていく人 {t['pos'][1]:.2f}m 先")
+        if f["lost"]:
+            node.get_logger().info(f"フォロー: 見つけた({now - f['seen']:.1f}秒ぶり)")
+            f["lost"] = None
         f["seen"] = now
         x, d = t["pos"]
+        follow_track(f, x, d, t["at"])
         dist, angle = math.hypot(x, d), math.atan2(x, d)   # 右にいるほど正
         wz = 0.0
         if abs(math.degrees(angle)) > (FOLLOW_TURN_NEAR_DEG if dist <= FOLLOW_DIST + 0.1 else FOLLOW_TURN_DEG):
@@ -637,10 +811,10 @@ def main():
             vx, vy = 0.0, FOLLOW_STRAFE * (1.0 if act == "LEFT" else -1.0)
         elif act == "WAIT":
             vx = 0.0
-        if act == "WAIT" and not f["waiting"] and now - st["blocked_said"] > 3.0:
-            st["blocked_said"] = now
-            event({"type": "blocked", "by": "follow", "dist": t["obstacle"]["front"], "free": None})
-        f["waiting"] = act == "WAIT"
+        if act != "WAIT":
+            f["block"] = None
+        elif not follow_block(f, t, now):    # 待つ・声をかける・やめるを選ぶ
+            return None
         if act.lower() != f["act"]:
             node.get_logger().info(f"フォロー: {act} (人 {dist:.2f}m {math.degrees(angle):+.0f}度 "
                                    f"間の正面 {t['obstacle']['front'] if t['obstacle']['front'] is not None else '-'}m)")
@@ -793,7 +967,8 @@ def main():
     node.create_timer(1.0 / RATE_HZ, tick)
     node.get_logger().info(f"台車: 車輪 直径{WHEEL_R * 2:.3f}m 向き{INVERT} 最大 {MAX_LINEAR}m/s {MAX_ANGULAR}rad/s "
                            f"ソケット {ROUTER_SOCK} 人の方を向く {'する' if TURN_ENABLE else 'しない'}(最大 {TURN_MAX}rad/s) "
-                           f"おさんぽの行き先 {'LLM(' + WALK_LLM_MODEL + ')' if WALK_LLM else '決まりごと'}")
+                           f"おさんぽの行き先 {'LLM(' + WALK_LLM_MODEL + ')' if WALK_LLM else '決まりごと'} "
+                           f"フォローで塞がった・見失ったとき {'LLM' if FOLLOW_LLM else '決まりごと'}")
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, Exception):

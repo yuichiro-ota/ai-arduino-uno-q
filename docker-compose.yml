@@ -100,4 +100,5 @@ services:
       - WALK_LLM_EVERY=${WALK_LLM_EVERY:-8}         # [秒] 広い所で行き先を選び直す間隔
       - FOLLOW_DIST=${FOLLOW_DIST:-0.7}             # [m] フォローで人との間をあける距離
       - FOLLOW_SPEED=${FOLLOW_SPEED:-0.15}          # [m/s] フォローで前に進む速さの上限
+      - FOLLOW_LLM=${FOLLOW_LLM:-1}                 # フォローで塞がった・見失ったときにどうするかを LLM に選ばせる(0 なら決まりごとだけ)
     command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && exec python3 ritsu_base.py"]

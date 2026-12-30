@@ -6,6 +6,8 @@
 # 空なら今までどおり(すべてのインターフェース)。
 set -e
 source /opt/ros/jazzy/setup.bash
+# LiDAR のドライバー(sllidar_ros2)をビルドしてあれば読み込む
+[ -f /opt/sllidar_ws/install/setup.bash ] && source /opt/sllidar_ws/install/setup.bash
 
 if [ -n "${RITSU_LINK_IPS:-}" ]; then
   addrs="        <address>127.0.0.1</address>"

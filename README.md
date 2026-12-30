@@ -46,7 +46,8 @@ iPhone ─/remote─▶ nginx:8080 ─ /llm/* (+APIキー) ───────
 
 | パス | 内容 |
 |---|---|
-| `docker-compose.yml` | `renderer`（nginx）、`rosbridge`、`perception`（人検出）、`memory`（記憶・反応の記録）、`base`（台車）。ROS 2 のノードはホストネットワーク + `ipc: host`。`.env` の `COMPOSE_PROFILES`（`main` / `camera`）で、その機械で動かすものを選ぶ |
+| `docker-compose.yml` | `renderer`（nginx）、`rosbridge`、`perception`（人検出）、`memory`（記憶・反応の記録）、`base`（台車）、`lidar`（LiDAR）。ROS 2 のノードはホストネットワーク + `ipc: host`。`.env` の `COMPOSE_PROFILES`（`main` / `camera`）で、その機械で動かすものを選ぶ |
+| `ros/ritsu_lidar.launch.py` | LiDAR（RPLIDAR C1）の起動。`sllidar_ros2` のノード（`/scan`）と TF `base_link → laser` |
 | `ros/ritsu_entry.sh` | ROS 2 のコンテナの入口。`RITSU_LINK_IPS` があれば ROS 2 の通信を有線LAN（UNO Q 2台の間）と同じ機械の中だけにする |
 | `.env` | **LiteLLM の接続先とAPIキー**（`.env.example` からコピー。配信されない場所にある） |
 | `nginx/default.conf.template` | 起動時に `.env` の値を埋め込む nginx 設定。`/llm/` を LiteLLM に中継してキーを付ける。`/rosbridge` を rosbridge に中継、`/remote` で入力ページを返す |
@@ -308,8 +309,8 @@ Linux 側の `base` サービス（`ros/ritsu_base.py`）が `/cmd_vel` を4輪�
 
 ```
 UNO Q #1 (192.168.3.80 / 有線 10.10.0.1)        UNO Q #2 (192.168.3.81 / 有線 10.10.0.2)
-  renderer・rosbridge・memory・base   ◀─ 有線LAN（ROS 2）─▶   perception ─USB─ Gemini 335
-  画面・台車(STM32)                                              
+  renderer・rosbridge・memory・base・lidar ◀─ 有線LAN（ROS 2）─▶ perception ─USB─ Gemini 335
+  画面・台車(STM32)・RPLIDAR C1                                            
 ```
 
 | | `.env` の `COMPOSE_PROFILES` | `.env` の `RITSU_LINK_IPS` |
@@ -357,6 +358,22 @@ UNO Q #1 (192.168.3.80 / 有線 10.10.0.1)        UNO Q #2 (192.168.3.81 / 有�
 - `DEBUG_SNAPSHOT=1` の確認用画像は #2 の `renderer/debug/camera.jpg` に出ます（#1 の `:8080/debug/` には出ない）。見るときは #2 から `scp` で持ってくる。
 - 2台の時計は合っていなくてよい（ノードは届いた時刻で判断していて、相手の時刻と比べない）。
 - #2 は人検出だけなので、CPU に余裕があれば `PERCEPTION_FPS`（既定 8）を上げられます。`docker stats ritsu-camera` で CPU を見ながら決める。
+
+## 9. LiDAR（Slamtec RPLIDAR C1）
+
+`lidar` サービス（`ros/ritsu_lidar.launch.py`）が、LiDAR の360度の距離を `/scan`（`sensor_msgs/LaserScan`、約10回/秒）に出し、台車の中心から見た LiDAR の位置を TF（`base_link → laser`）に出します。ドライバーは Slamtec 公式の `sllidar_ros2`（apt の `rplidar_ros` 2.1.0 には C1 の設定が無いため、`ros/Dockerfile` で版を固定してビルド）。main の組なので、画面と台車の UNO Q（#1）で動きます。
+
+```bash
+lsusb | grep CP210                       # 10c4:ea60 Silicon Labs CP210x が出れば認識している
+ls -l /dev/serial/by-id/                 # LiDAR のポート
+docker compose up -d --build
+docker logs -f ritsu-lidar               # SLLidar health status : OK が出れば動いている
+docker exec -it ritsu-lidar /app/ritsu_entry.sh ros2 topic hz /scan
+```
+
+- 環境変数: `LIDAR_PORT`（既定 `/dev/ttyUSB0`。`/dev/serial/by-id/usb-Silicon_Labs_…` を書くと挿す口や順番が変わっても同じ）、`LIDAR_INVERTED`（逆さに付けたら `true`）、`LIDAR_X` / `LIDAR_Y` / `LIDAR_Z`（台車の中心から LiDAR まで [m]、前・左・上）、`LIDAR_YAW_DEG`（LiDAR の0度が台車の前から左回りに何度ずれているか）
+- 抜けたり、つながらなかったりしても、ドライバーは3秒おきにやり直す（コンテナは止まらない）。
+- USB の差し込みが甘いと `lsusb` にも `dmesg` にも何も出ない。挿したときに `dmesg` に `cp210x converter now attached to ttyUSB0` が出るかで確かめる。
 
 ## デバッグ
 

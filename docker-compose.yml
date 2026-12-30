@@ -5,11 +5,12 @@
 #   perception : 深度カメラ(Orbbec Gemini 335)の人検出・傾き・マスターの顔の見分け ROS 2 ノード
 #   memory     : 律の記憶(今日のこと・マスターとの話)と反応の記録を ./data に残す ROS 2 ノード
 #   base       : 台車(メカナム4輪)。/cmd_vel を UNO Q の STM32 (arduino/ritsu-base) へ送り /odom を出す ROS 2 ノード
+#   lidar      : LiDAR (Slamtec RPLIDAR C1)。/scan(360度)と TF base_link → laser を出す ROS 2 ノード
 #   ROS 2 のノードはホストネットワーク + ipc: host (同じホスト内のDDS共有メモリ通信のため)。
 #   台車のノードや別マシン(Jetson 等)の ROS 2 とも、同じネットワーク・同じ ROS_DOMAIN_ID ならつながる。
 #
 #   UNO Q 2台に分けられる(.env の COMPOSE_PROFILES で、その機械で動かすものを選ぶ):
-#     main   : renderer・rosbridge・memory・base(画面と台車の UNO Q)
+#     main   : renderer・rosbridge・memory・base・lidar(画面と台車の UNO Q)
 #     camera : perception(深度カメラの UNO Q)
 #     1台で全部なら COMPOSE_PROFILES=main,camera
 #   2台のときは .env の RITSU_LINK_IPS に有線LANの2つのIPを書くと、ROS 2 は有線だけを通る(ros/ritsu_entry.sh)。
@@ -115,3 +116,20 @@ services:
       - FOLLOW_SPEED=${FOLLOW_SPEED:-0.15}          # [m/s] フォローで前に進む速さの上限
       - FOLLOW_LLM=${FOLLOW_LLM:-1}                 # フォローで塞がった・見失ったときにどうするかを LLM に選ばせる(0 なら決まりごとだけ)
     command: ["python3", "ritsu_base.py"]
+
+  lidar:
+    <<: *ros
+    container_name: ritsu-lidar
+    privileged: true                                # USB シリアル (/dev/ttyUSB0)。抜き挿ししても見えるよう /dev ごと渡す
+    volumes:
+      - /dev:/dev
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - RITSU_LINK_IPS=${RITSU_LINK_IPS:-}          # 2台のとき有線LANのIP(例 10.10.0.1,10.10.0.2)。ROS 2 を有線だけに流す
+      - LIDAR_PORT=${LIDAR_PORT:-/dev/ttyUSB0}      # /dev/serial/by-id/... を書くと挿す口が変わっても同じ
+      - LIDAR_INVERTED=${LIDAR_INVERTED:-false}     # 逆さに付けたら true
+      - LIDAR_X=${LIDAR_X:-0}                       # [m] 台車の中心から LiDAR まで(前)
+      - LIDAR_Y=${LIDAR_Y:-0}                       # [m] 同(左)
+      - LIDAR_Z=${LIDAR_Z:-0.15}                    # [m] 同(床からではなく台車の中心から上)
+      - LIDAR_YAW_DEG=${LIDAR_YAW_DEG:-0}           # [度] LiDAR の 0度が台車の前から左回りに何度ずれているか
+    command: ["ros2", "launch", "/app/ritsu_lidar.launch.py"]

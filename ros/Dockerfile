@@ -16,5 +16,8 @@ WORKDIR /app
 ADD https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx models/yunet.onnx
 # 顔の見分け(マスターの顔) SFace (OpenCV Zoo, Apache 2.0, 約37MB)
 ADD https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx models/sface.onnx
-COPY ritsu_perception.py ritsu_memory.py ritsu_base.py ./
+COPY ritsu_perception.py ritsu_memory.py ritsu_base.py ritsu_entry.sh ./
+RUN chmod +x ritsu_entry.sh
 ENV PYTHONUNBUFFERED=1
+# ROS 2 の環境を読み込み、RITSU_LINK_IPS があれば ROS 2 の通信を有線LANだけにしてからコマンドを動かす
+ENTRYPOINT ["/app/ritsu_entry.sh"]

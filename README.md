@@ -46,7 +46,8 @@ iPhone ─/remote─▶ nginx:8080 ─ /llm/* (+APIキー) ───────
 
 | パス | 内容 |
 |---|---|
-| `docker-compose.yml` | `renderer`（nginx）、`rosbridge`、`perception`（人検出）、`memory`（記憶・反応の記録）、`base`（台車）。ROS 2 のノードはホストネットワーク + `ipc: host` |
+| `docker-compose.yml` | `renderer`（nginx）、`rosbridge`、`perception`（人検出）、`memory`（記憶・反応の記録）、`base`（台車）。ROS 2 のノードはホストネットワーク + `ipc: host`。`.env` の `COMPOSE_PROFILES`（`main` / `camera`）で、その機械で動かすものを選ぶ |
+| `ros/ritsu_entry.sh` | ROS 2 のコンテナの入口。`RITSU_LINK_IPS` があれば ROS 2 の通信を有線LAN（UNO Q 2台の間）と同じ機械の中だけにする |
 | `.env` | **LiteLLM の接続先とAPIキー**（`.env.example` からコピー。配信されない場所にある） |
 | `nginx/default.conf.template` | 起動時に `.env` の値を埋め込む nginx 設定。`/llm/` を LiteLLM に中継してキーを付ける。`/rosbridge` を rosbridge に中継、`/remote` で入力ページを返す |
 | `ros/Dockerfile` | ROS 2 Jazzy のイメージ（rosbridge、Orbbec SDK、OpenCV、顔検出モデル YuNet、顔の見分けモデル SFace） |
@@ -171,7 +172,7 @@ sudo reboot
 | `/ritsu/base_status` | `std_msgs/String` | 台車 → 入力ページ | JSON `{"ok":true,"error":"","fault":[],"enc_b":[B相で向きを読めている車輪],"speed":[4輪 m/s],"cmd":[vx,vy,wz]}` 0.5秒ごと |
 
 - `/ritsu/chat_user` に応答するのは、URL に `?kiosk=1` を付けて開いた画面（キオスク表示）だけです。PC などで `index.html` を開いて確認しても、二重に返事をしません。
-- ROS 2 のコマンドで試す例: `docker exec -it ritsu-camera bash -c "source /opt/ros/jazzy/setup.bash && ros2 topic echo /ritsu/person"`
+- ROS 2 のコマンドで試す例: `docker exec -it ritsu-base /app/ritsu_entry.sh ros2 topic echo /ritsu/person`（`docker exec` はコンテナの入口を通らないので、`/app/ritsu_entry.sh` を前に付けて ROS 2 の環境と有線LANの設定を読み込む）
 - 別のマシン（台車の Jetson など）の ROS 2 からも、同じネットワーク・同じ `ROS_DOMAIN_ID`（既定 0）ならトピックが見えます。
 
 ## 声（マイク・スピーカー）
@@ -300,6 +301,62 @@ Linux 側の `base` サービス（`ros/ritsu_base.py`）が `/cmd_vel` を4輪�
 
 - 環境変数: `TURN_ENABLE`（人の方を向くか、既定 1）・`TURN_MAX`・`TURN_SIGN`、`WHEEL_DIAMETER`（車輪の直径、既定 0.08m）、`WHEEL_LX` / `WHEEL_LY`（車体の中心から前後の軸・左右の車輪まで、既定 0.10m / 0.12m）。実測して `.env` に書くと `/odom` が正確になる。`MAX_LINEAR` / `MAX_ANGULAR`（速さの上限、既定 0.3m/s / 1.2rad/s）
 - arduino-router のソケットは `/var/run/arduino-router.sock` を想定（違うときは compose の `volumes` と `ROUTER_SOCK` を直す）
+
+## 8. UNO Q 2台（深度カメラを別の UNO Q で）
+
+深度カメラの処理（`perception`）だけを2台目の UNO Q で動かし、1台目は画面と台車に使います。2台は有線LANで直接つなぎ、ROS 2 はその有線だけを通します（Wi-Fi は git pull・SSH・LLM 用）。
+
+```
+UNO Q #1 (192.168.3.80 / 有線 10.10.0.1)        UNO Q #2 (192.168.3.81 / 有線 10.10.0.2)
+  renderer・rosbridge・memory・base   ◀─ 有線LAN（ROS 2）─▶   perception ─USB─ Gemini 335
+  画面・台車(STM32)                                              
+```
+
+| | `.env` の `COMPOSE_PROFILES` | `.env` の `RITSU_LINK_IPS` |
+|---|---|---|
+| 1台で全部（今まで） | `main,camera` | 空 |
+| #1 画面と台車 | `main` | `10.10.0.1,10.10.0.2` |
+| #2 深度カメラ | `camera` | `10.10.0.1,10.10.0.2` |
+
+`RITSU_LINK_IPS` があると、ROS 2（Fast DDS）は同じ機械の中（共有メモリ・127.0.0.1）と、そのIPのインターフェースだけで通信し、相手を直接たずねます（`ros/ritsu_entry.sh`）。この機械に無いIPは無視されるので、2台とも同じ値を書きます。有線が抜けても、同じ機械の中のノードどうしはつながったままです。
+
+1. **有線LANに固定IPを付ける**（両方の UNO Q で。`ipv4.never-default yes` で、インターネットは今までどおり Wi-Fi を通る）
+   ```bash
+   nmcli device                      # 有線の名前を確かめる（eth0 / end0 / USB-LAN なら enx… など）
+   sudo nmcli con add type ethernet ifname <有線の名前> con-name ritsu-link \
+     ipv4.method manual ipv4.addresses 10.10.0.1/24 ipv4.never-default yes ipv6.method disabled   # #2 は 10.10.0.2/24
+   sudo nmcli con up ritsu-link
+   ping -c 3 10.10.0.2               # #1 から（#2 からは 10.10.0.1）
+   ```
+2. **#2 に配置する**（Docker が入っているか `docker compose version` で確かめる）
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ""   # 出た公開鍵を GitHub のリポジトリの Deploy keys に追加（読み取り専用。#1 とは別の鍵）
+   mkdir -p ~/ritu && cd ~/ritu && git clone git@github.com:yuichiro-ota/ai-arduino-uno-q.git
+   cd ai-arduino-uno-q
+   cp .env.example .env && chmod 600 .env   # COMPOSE_PROFILES=camera と RITSU_LINK_IPS=10.10.0.1,10.10.0.2 にする（LiteLLM の行は使わない）
+   ```
+   登録したマスターの顔の数値を #1 から持ってくる（#1 で）: `scp -r ~/ritu/ai-arduino-uno-q/data/faces arduino@192.168.3.81:~/ritu/ai-arduino-uno-q/data/`
+3. **深度カメラを #2 につなぎかえて起動する**（#2 で）
+   ```bash
+   docker compose up -d --build
+   docker logs -f ritsu-camera                 # 5秒ごとに検出状況が出る
+   ```
+4. **#1 を切り替える**（#1 で。`.env` に `COMPOSE_PROFILES=main` と `RITSU_LINK_IPS=10.10.0.1,10.10.0.2` を足す）
+   ```bash
+   cd ~/ritu/ai-arduino-uno-q && git pull
+   docker rm -f ritsu-camera                   # #1 で動いていたカメラのコンテナを止める
+   docker compose up -d --build --force-recreate
+   ```
+5. **確かめる**（#1 で）
+   ```bash
+   docker exec -it ritsu-base /app/ritsu_entry.sh ros2 topic hz /ritsu/obstacle   # #2 のカメラの知らせが届いている（数回/秒）
+   ```
+   画面右上の **CAMERA** ランプが緑になり、`/remote` の「動かす」に障害物の距離が出れば、つながっています。ROS 2 が Wi-Fi を通っていないことは、#2 で `ip -s link show <Wi-Fi の名前>` の TX bytes が、カメラが動いている間もほとんど増えないことで確かめられます。
+
+- 1台に戻すときは、#1 の `.env` を `COMPOSE_PROFILES=main,camera`・`RITSU_LINK_IPS=`（空）にして、カメラを #1 につなぎ、`docker compose up -d --force-recreate`。
+- `DEBUG_SNAPSHOT=1` の確認用画像は #2 の `renderer/debug/camera.jpg` に出ます（#1 の `:8080/debug/` には出ない）。見るときは #2 から `scp` で持ってくる。
+- 2台の時計は合っていなくてよい（ノードは届いた時刻で判断していて、相手の時刻と比べない）。
+- #2 は人検出だけなので、CPU に余裕があれば `PERCEPTION_FPS`（既定 8）を上げられます。`docker stats ritsu-camera` で CPU を見ながら決める。
 
 ## デバッグ
 

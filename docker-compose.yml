@@ -7,6 +7,12 @@
 #   base       : 台車(メカナム4輪)。/cmd_vel を UNO Q の STM32 (arduino/ritsu-base) へ送り /odom を出す ROS 2 ノード
 #   ROS 2 のノードはホストネットワーク + ipc: host (同じホスト内のDDS共有メモリ通信のため)。
 #   台車のノードや別マシン(Jetson 等)の ROS 2 とも、同じネットワーク・同じ ROS_DOMAIN_ID ならつながる。
+#
+#   UNO Q 2台に分けられる(.env の COMPOSE_PROFILES で、その機械で動かすものを選ぶ):
+#     main   : renderer・rosbridge・memory・base(画面と台車の UNO Q)
+#     camera : perception(深度カメラの UNO Q)
+#     1台で全部なら COMPOSE_PROFILES=main,camera
+#   2台のときは .env の RITSU_LINK_IPS に有線LANの2つのIPを書くと、ROS 2 は有線だけを通る(ros/ritsu_entry.sh)。
 
 x-ros: &ros
   build: ./ros
@@ -14,11 +20,13 @@ x-ros: &ros
   restart: unless-stopped
   network_mode: host
   ipc: host
+  profiles: ["main"]
 
 services:
   renderer:
     image: nginx:alpine
     container_name: ritsu-renderer
+    profiles: ["main"]
     restart: unless-stopped
     ports:
       - "8080:80"
@@ -37,18 +45,21 @@ services:
     container_name: ritsu-rosbridge
     environment:
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
-    command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && exec ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090"]
+      - RITSU_LINK_IPS=${RITSU_LINK_IPS:-}          # 2台のとき有線LANのIP(例 10.10.0.1,10.10.0.2)。ROS 2 を有線だけに流す
+    command: ["ros2", "launch", "rosbridge_server", "rosbridge_websocket_launch.xml", "port:=9090"]
 
   perception:
     <<: *ros
     container_name: ritsu-camera
+    profiles: ["camera"]
     privileged: true                                # USBデバイスアクセス (Gemini 335)
     volumes:
       - /dev/bus/usb:/dev/bus/usb
-      - ./renderer/debug:/app/debug                 # DEBUG_SNAPSHOT=1 のとき camera.jpg を保存(:8080/debug/camera.jpg)
+      - ./renderer/debug:/app/debug                 # DEBUG_SNAPSHOT=1 のとき camera.jpg を保存(:8080/debug/camera.jpg。2台のときはカメラの UNO Q の renderer/debug に出る)
       - ./data:/data                                # 登録したマスターの顔の特徴 (data/faces/master.npy)
     environment:
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - RITSU_LINK_IPS=${RITSU_LINK_IPS:-}          # 2台のとき有線LANのIP(例 10.10.0.1,10.10.0.2)。ROS 2 を有線だけに流す
       - CAMERA_ROTATE=${CAMERA_ROTATE:-0}           # カメラを縦置きしたとき 90/180/270
       - PERCEPTION_FPS=${PERCEPTION_FPS:-8}         # UNO Q の CPU に合わせた検出回数
       - DEBUG_SNAPSHOT=${DEBUG_SNAPSHOT:-0}
@@ -60,7 +71,7 @@ services:
       - CAMERA_PITCH_DEG=${CAMERA_PITCH_DEG:-0}     # [度] カメラの下向きの角度
       - ROBOT_HALF_WIDTH=${ROBOT_HALF_WIDTH:-0.2}   # [m] 台車の幅の半分+余裕(この内側の物が正面の障害物)
       - OBSTACLE_MIN=${OBSTACLE_MIN:-0.15}          # [m] これより近い深度は使わない(映り込む台車自身など)
-    command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && exec python3 ritsu_perception.py"]
+    command: ["python3", "ritsu_perception.py"]
 
   memory:
     <<: *ros
@@ -69,10 +80,11 @@ services:
       - ./data:/data                                # memory.json(覚えていること) / log/日付.jsonl(反応の記録)
     environment:
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - RITSU_LINK_IPS=${RITSU_LINK_IPS:-}          # 2台のとき有線LANのIP(例 10.10.0.1,10.10.0.2)。ROS 2 を有線だけに流す
       - LEARN_DAYS=${LEARN_DAYS:-30}                # 反応の結果を何日分集計するか
       - TZ=${TZ:-Asia/Tokyo}                        # 記録の日付・時刻を日本時間にする
       - NEWS_FEEDS=${NEWS_FEEDS-top-picks,entertainment,sports,science,it}   # 話題にするニュースの種類(空で取らない)
-    command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && exec python3 ritsu_memory.py"]
+    command: ["python3", "ritsu_memory.py"]
 
   base:
     <<: *ros
@@ -81,6 +93,7 @@ services:
       - /var/run/arduino-router.sock:/var/run/arduino-router.sock   # STM32 と話す arduino-router (UNO Q の Linux 側)
     environment:
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - RITSU_LINK_IPS=${RITSU_LINK_IPS:-}          # 2台のとき有線LANのIP(例 10.10.0.1,10.10.0.2)。ROS 2 を有線だけに流す
       - WHEEL_DIAMETER=${WHEEL_DIAMETER:-0.08}      # [m] 車輪の直径
       - WHEEL_LX=${WHEEL_LX:-0.10}                  # [m] 車体の中心から前輪・後輪の軸まで
       - WHEEL_LY=${WHEEL_LY:-0.12}                  # [m] 車体の中心から左右の車輪まで
@@ -101,4 +114,4 @@ services:
       - FOLLOW_DIST=${FOLLOW_DIST:-0.7}             # [m] フォローで人との間をあける距離
       - FOLLOW_SPEED=${FOLLOW_SPEED:-0.15}          # [m/s] フォローで前に進む速さの上限
       - FOLLOW_LLM=${FOLLOW_LLM:-1}                 # フォローで塞がった・見失ったときにどうするかを LLM に選ばせる(0 なら決まりごとだけ)
-    command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && exec python3 ritsu_base.py"]
+    command: ["python3", "ritsu_base.py"]

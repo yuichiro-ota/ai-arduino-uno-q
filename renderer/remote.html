@@ -441,6 +441,8 @@
         `・車輪の速さ[m/s] ${['左前', '右前', '左後', '右後'].map((w, i) => `${w} ${st.speed[i].toFixed(2)}`).join(' ')}` +
         (st.obstacle ? `・障害物[m] ${['front', 'left', 'right'].map(k => `${{ front: '前', left: '左', right: '右' }[k]} ${st.obstacle[k] == null ? '-' : st.obstacle[k].toFixed(2)}`).join(' ')}` +
                        (st.blocked ? '(前に近いので進みません)' : '') : '・障害物: カメラから知らせなし') +
+        (st.lidar ? `・LiDAR すき間[m] ${['front', 'back', 'left', 'right'].map(k => `${{ front: '前', back: '後', left: '左', right: '右' }[k]} ${st.lidar[k] == null ? '-' : st.lidar[k].toFixed(2)}`).join(' ')}` +
+                    (st.lidar_limit && st.lidar_limit.length ? `(${st.lidar_limit.map(k => ({ front: '前', back: '後ろ', left: '左', right: '右' }[k])).join('・')}へはゆっくり・止める)` : '') : '・LiDAR: 知らせなし') +
         `・B相 ${st.enc_b && st.enc_b.length ? st.enc_b.join('・') : 'まだ'}`;
   });
   setInterval(() => {

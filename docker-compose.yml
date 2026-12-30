@@ -115,6 +115,18 @@ services:
       - FOLLOW_DIST=${FOLLOW_DIST:-0.7}             # [m] フォローで人との間をあける距離
       - FOLLOW_SPEED=${FOLLOW_SPEED:-0.15}          # [m/s] フォローで前に進む速さの上限
       - FOLLOW_LLM=${FOLLOW_LLM:-1}                 # フォローで塞がった・見失ったときにどうするかを LLM に選ばせる(0 なら決まりごとだけ)
+      - ROBOT_LENGTH=${ROBOT_LENGTH:-0.28}          # [m] 台車の前後の長さ(中心から ±0.14)(LiDAR のすき間を台車の端から測る)
+      - ROBOT_WIDTH=${ROBOT_WIDTH:-0.38}            # [m] 台車の左右の幅(中心から ±0.19)
+      - LIDAR_X=${LIDAR_X:-0}                       # LiDAR の位置・向き(lidar サービスと同じ値)
+      - LIDAR_Y=${LIDAR_Y:-0}
+      - LIDAR_YAW_DEG=${LIDAR_YAW_DEG:-0}
+      - LIDAR_GUARD=${LIDAR_GUARD:-1}               # 0 なら LiDAR では遅くも止めもしない(すき間の表示だけ)
+      - LIDAR_STOP_FRONT=${LIDAR_STOP_FRONT:-0.10}  # [m] 台車の端からのすき間がこれ以下でその向きへは動かない
+      - LIDAR_SLOW_FRONT=${LIDAR_SLOW_FRONT:-0.25}  # [m] これより近いとその向きへの速さを落とす
+      - LIDAR_STOP_BACK=${LIDAR_STOP_BACK:-0.10}
+      - LIDAR_SLOW_BACK=${LIDAR_SLOW_BACK:-0.25}
+      - LIDAR_STOP_SIDE=${LIDAR_STOP_SIDE:-0.08}
+      - LIDAR_SLOW_SIDE=${LIDAR_SLOW_SIDE:-0.20}
     command: ["python3", "ritsu_base.py"]
 
   lidar:

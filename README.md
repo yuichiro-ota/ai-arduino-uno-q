@@ -373,6 +373,9 @@ docker exec -it ritsu-lidar /app/ritsu_entry.sh ros2 topic hz /scan
 
 - 環境変数: `LIDAR_PORT`（既定 `/dev/ttyUSB0`。`/dev/serial/by-id/usb-Silicon_Labs_…` を書くと挿す口や順番が変わっても同じ）、`LIDAR_INVERTED`（逆さに付けたら `true`）、`LIDAR_X` / `LIDAR_Y` / `LIDAR_Z`（台車の中心から LiDAR まで [m]、前・左・上）、`LIDAR_YAW_DEG`（LiDAR の0度が台車の前から左回りに何度ずれているか）
 - 抜けたり、つながらなかったりしても、ドライバーは3秒おきにやり直す（コンテナは止まらない）。
+- **LiDAR の安全装置**（台車のノード）: `/scan` を台車の向きに直し、台車の端から前・後ろ・左・右の通り道（台車の幅・長さの帯）の中のいちばん近い物までの「すき間」を出す。**物がある向きへ動くときだけ**、すき間が `LIDAR_SLOW_*` より近いと遅くし、`LIDAR_STOP_*` で止める（既定は前・後ろ 0.25m で遅く 0.10m で止める、横 0.20m / 0.08m）。回るのと、反対の向きへ動くのは止めない。狭い部屋でも止まりすぎないよう、すき間は台車の中心ではなく端から測る（`ROBOT_LENGTH`=0.28・`ROBOT_WIDTH`=0.38 [m]）。`/remote` の「動かす」に「LiDAR すき間[m] 前 後 左 右」が出る。`LIDAR_GUARD=0` で表示だけにできる
+- LiDAR は床から約 0.6m の面しか見えない。前の低い物は今までどおりカメラ（正面 0.4m で前進を止める）が受け持つ。後ろと横の低い物（床のコード・低い箱など）はどちらにも見えない
+- `LIDAR_X` / `LIDAR_Y` / `LIDAR_YAW_DEG` は台車のノードも使う（`.env` に書けば両方に入る）。C1 は矢印（正面）の側が `/scan` の 180度なので、矢印を台車の前に向けたら `LIDAR_YAW_DEG=180`
 - USB の差し込みが甘いと `lsusb` にも `dmesg` にも何も出ない。挿したときに `dmesg` に `cp210x converter now attached to ttyUSB0` が出るかで確かめる。
 
 ## デバッグ

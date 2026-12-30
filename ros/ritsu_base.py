@@ -41,11 +41,18 @@ arduino-router(Linux 側の Bridge の仲立ち)経由で送る。エンコー�
   /ritsu/follow_target  std_msgs/String  JSON {"x","d","face","lost","obstacle"} ついていく人の位置(カメラのノードが出す)
   /ritsu/obstacle   std_msgs/String  JSON {"front","left","right"} 前方の障害物までの距離 [m](カメラのノードが出す)
                     front が OBSTACLE_STOP より近い間は、前に進む指令だけ止める(回る・下がるはできる。十字ボタンも同じ)
+  /scan             sensor_msgs/LaserScan  LiDAR (RPLIDAR C1。lidar のノードが出す)。台車の端から前・後ろ・左・右の
+                    通り道(台車の幅・長さの帯)の中のいちばん近い物までの「すき間」を出し、物がある向きへ動く分だけ
+                    LIDAR_SLOW_* から遅くして LIDAR_STOP_* で止める(回るのと、反対の向きへ動くのは止めない)。
+                    LiDAR は床から約0.6mの面しか見えないので、前の低い物は今までどおりカメラが受け持つ。
+                    知らせが LIDAR_STALE_SEC より古ければ使わない(カメラだけで今までどおり動く)
 発行トピック:
   /odom             nav_msgs/Odometry  frame odom / child base_link
   /ritsu/base_status  std_msgs/String  JSON {"ok":bool, "error":"...", "fault":[...], "enc_b":[...], "speed":[4輪 m/s], "cmd":[vx,vy,wz],
                                                 "turn":"向いている理由" or null, "turn_enable":bool, "move":"動いている向き" or null,
                                                 "obstacle":{"front","left","right"} or null, "blocked":bool,
+                                                "lidar":{"front","back","left","right"} 台車の端からのすき間 [m] or null,
+                                                "lidar_limit":["front"|"back"|"left"|"right", ...] LiDAR で遅くしている・止めている向き,
                                                 "walk":"forward"|"left"|"right"|"person"|"think" or null(おさんぽ中の動き。
                                                 think は正面が塞がって次の向きを LLM に聞いている),
                                                 "follow":"find"|"forward"|"near"|"turn"|"left"|"right"|"wait"|"lost"|"search" or null,
@@ -95,6 +102,8 @@ import msgpack
 import rclpy
 from geometry_msgs.msg import PointStamped, Twist
 from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool, String
 
 ROUTER_SOCK = os.environ.get("ROUTER_SOCK", "/var/run/arduino-router.sock")
@@ -124,6 +133,22 @@ OBSTACLE_STALE_SEC = 1.0             # これより古い障害物の知らせ�
 CAMERA_LOST_SEC = 5.0                # おさんぽ・フォローは、知らせがこれだけ続けて途切れたらやめる(それまでは止まって待つ。
                                      # UNO Q が忙しいとカメラのノードが一瞬遅れるので、少しの途切れではやめない)
 OBSTACLE_FREE = 0.8                  # [m] 左右の物がこれより遠ければ「空いている」
+# LiDAR の安全装置。すき間は台車の端から物まで [m]。狭い部屋でも止まりすぎないよう、近づくほど遅くして、ごく近くで止める
+ROBOT_LENGTH = float(os.environ.get("ROBOT_LENGTH", "0.28"))     # [m] 台車の前後の長さ(中心から前後 ±0.14)
+ROBOT_WIDTH = float(os.environ.get("ROBOT_WIDTH", "0.38"))       # [m] 台車の左右の幅(中心から左右 ±0.19)
+LIDAR_X = float(os.environ.get("LIDAR_X", "0"))                  # [m] 台車の中心から LiDAR まで(前)
+LIDAR_Y = float(os.environ.get("LIDAR_Y", "0"))                  # [m] 同(左)
+LIDAR_YAW = math.radians(float(os.environ.get("LIDAR_YAW_DEG", "0")))   # LiDAR の 0度が台車の前から左回りに何度か
+LIDAR_GUARD = os.environ.get("LIDAR_GUARD", "1") != "0"          # 0 なら LiDAR では遅くも止めもしない(すき間の表示だけ)
+LIDAR_STOP_FRONT = float(os.environ.get("LIDAR_STOP_FRONT", "0.10"))
+LIDAR_SLOW_FRONT = float(os.environ.get("LIDAR_SLOW_FRONT", "0.25"))
+LIDAR_STOP_BACK = float(os.environ.get("LIDAR_STOP_BACK", "0.10"))
+LIDAR_SLOW_BACK = float(os.environ.get("LIDAR_SLOW_BACK", "0.25"))
+LIDAR_STOP_SIDE = float(os.environ.get("LIDAR_STOP_SIDE", "0.08"))
+LIDAR_SLOW_SIDE = float(os.environ.get("LIDAR_SLOW_SIDE", "0.20"))
+LIDAR_LANE_MARGIN = 0.03             # [m] 通り道の帯を台車の幅・長さよりこれだけ広く見る
+LIDAR_STALE_SEC = 0.5                # これより古い /scan は使わない(10回/秒なので5回分)
+SIDE_JA = {"front": "前", "back": "後ろ", "left": "左", "right": "右"}
 WALK_SPEED = float(os.environ.get("WALK_SPEED", "0.08"))
 WALK_CLEAR = float(os.environ.get("WALK_CLEAR", "0.7"))
 WALK_TURN_SPEED = 0.5                # [rad/s] おさんぽで向きを変える速さ
@@ -248,7 +273,8 @@ def main():
           "speed": [0.0] * 4, "fault": 0, "enc_b": 0, "ok": False, "error": "", "n": 0, "t": time.monotonic(),
           "person": None, "turn": None, "turn_enable": TURN_ENABLE, "move": None,
           "obstacle": None, "obstacle_at": 0.0, "blocked": False, "blocked_said": 0.0, "walk": None,
-          "follow": None, "target": None, "llm_rest": 0.0}
+          "follow": None, "target": None, "llm_rest": 0.0,
+          "lidar": None, "lidar_at": 0.0, "lidar_limit": [], "lidar_trig": None}
 
     def on_cmd(msg):
         st["cmd"] = (clamp(msg.linear.x, MAX_LINEAR), clamp(msg.linear.y, MAX_LINEAR), clamp(msg.angular.z, MAX_ANGULAR))
@@ -330,6 +356,62 @@ def main():
             st["obstacle_at"] = time.monotonic()
         except (ValueError, TypeError, AttributeError, KeyError):
             pass
+
+    def on_scan(msg):
+        """LiDAR の点を台車の向き(x 前 / y 左)に直し、台車の端から前・後ろ・左・右の通り道の中のいちばん近い物までのすき間を出す"""
+        n = len(msg.ranges)
+        key = (n, msg.angle_min, msg.angle_increment)
+        if st["lidar_trig"] is None or st["lidar_trig"][0] != key:   # 角度ごとの cos/sin は角度の並びが変わったときだけ計算する
+            st["lidar_trig"] = (key, [(math.cos(msg.angle_min + i * msg.angle_increment + LIDAR_YAW),
+                                       math.sin(msg.angle_min + i * msg.angle_increment + LIDAR_YAW)) for i in range(n)])
+        trig = st["lidar_trig"][1]
+        hl, hw, m = ROBOT_LENGTH / 2, ROBOT_WIDTH / 2, LIDAR_LANE_MARGIN
+        gap = {"front": 9.0, "back": 9.0, "left": 9.0, "right": 9.0}
+        lo, hi = max(msg.range_min, 0.02), msg.range_max
+        for r, (c, sn) in zip(msg.ranges, trig):
+            if not lo < r < hi:          # inf・nan・測れなかった点(0)は使わない
+                continue
+            x, y = LIDAR_X + r * c, LIDAR_Y + r * sn
+            if abs(y) <= hw + m:
+                if x > hl:
+                    gap["front"] = min(gap["front"], x - hl)
+                elif x < -hl:
+                    gap["back"] = min(gap["back"], -x - hl)
+            if abs(x) <= hl + m:
+                if y > hw:
+                    gap["left"] = min(gap["left"], y - hw)
+                elif y < -hw:
+                    gap["right"] = min(gap["right"], -y - hw)
+        st["lidar"] = {k: (round(v, 3) if v < 9.0 else None) for k, v in gap.items()}
+        st["lidar_at"] = time.monotonic()
+
+    def lidar_now():
+        g = st["lidar"]
+        return g if g and time.monotonic() - st["lidar_at"] < LIDAR_STALE_SEC else None
+
+    def guard_lidar(vx, vy, wz):
+        """LiDAR で、物がある向きへ動く分だけ遅くする・止める(回るのと、反対の向きへ動くのはそのまま)"""
+        g, limit = lidar_now(), []
+        if g and LIDAR_GUARD:
+            def scale(v, side, stop, slow):
+                d = g[side]
+                if d is None or d >= slow:
+                    return v
+                limit.append(side)
+                return 0.0 if d <= stop else v * (d - stop) / (slow - stop)
+            if vx > 0:
+                vx = scale(vx, "front", LIDAR_STOP_FRONT, LIDAR_SLOW_FRONT)
+            elif vx < 0:
+                vx = scale(vx, "back", LIDAR_STOP_BACK, LIDAR_SLOW_BACK)
+            if vy > 0:
+                vy = scale(vy, "left", LIDAR_STOP_SIDE, LIDAR_SLOW_SIDE)
+            elif vy < 0:
+                vy = scale(vy, "right", LIDAR_STOP_SIDE, LIDAR_SLOW_SIDE)
+        if limit != st["lidar_limit"] and limit:
+            node.get_logger().info("LiDAR: " + "・".join(f"{SIDE_JA[k]} すき間 {g[k]:.2f}m" for k in limit)
+                                   + " → " + ("止める" if (vx, vy) == (0.0, 0.0) else "遅くする"))
+        st["lidar_limit"] = limit
+        return vx, vy, wz
 
     def free_side(o=None):
         """空いている側(4-link-robot の Jev の決め方と同じ: 空いている方、両方なら広い方)。どちらも塞がっていれば None"""
@@ -883,6 +965,7 @@ def main():
                 st["cmd"] = (walk[0], 0.0, walk[1])
         manual = time.monotonic() - st["cmd_at"] <= CMD_TIMEOUT_SEC
         vx, vy, wz = guard_forward(*st["cmd"], "manual" if manual else "move" if st["move"] else "follow" if st["follow"] else "walk" if st["walk"] else "turn")
+        vx, vy, wz = guard_lidar(vx, vy, wz)
         if st["blocked"] and st["move"] and st["move"]["vx"] > 0:
             st["move"] = None            # 「前に来て」は止めて終わり(障害物の前で待ち続けない)
         v = (vx - vy - LXY * wz, vx + vy + LXY * wz, vx + vy - LXY * wz, vx - vy + LXY * wz)
@@ -948,6 +1031,7 @@ def main():
             "move": st["move"]["action"] if st["move"] else None,
             "obstacle": st["obstacle"] if time.monotonic() - st["obstacle_at"] < OBSTACLE_STALE_SEC else None,
             "blocked": st["blocked"],
+            "lidar": lidar_now(), "lidar_limit": st["lidar_limit"],
             "walk": walk_state(),
             "follow": st["follow"]["act"] if st["follow"] else None,
             "follow_dist": (round(math.hypot(*st["target"]["pos"]), 2) if st["follow"] and st["target"] and st["target"]["pos"]
@@ -961,6 +1045,7 @@ def main():
     node.create_subscription(Bool, "/ritsu/turn_enable", on_turn_enable, 10)
     node.create_subscription(String, "/ritsu/move", on_move, 10)
     node.create_subscription(String, "/ritsu/obstacle", on_obstacle, 10)
+    node.create_subscription(LaserScan, "/scan", on_scan, qos_profile_sensor_data)
     node.create_subscription(String, "/ritsu/walk", on_walk, 10)
     node.create_subscription(String, "/ritsu/follow", on_follow, 10)
     node.create_subscription(String, "/ritsu/follow_target", on_follow_target, 10)
@@ -968,7 +1053,9 @@ def main():
     node.get_logger().info(f"台車: 車輪 直径{WHEEL_R * 2:.3f}m 向き{INVERT} 最大 {MAX_LINEAR}m/s {MAX_ANGULAR}rad/s "
                            f"ソケット {ROUTER_SOCK} 人の方を向く {'する' if TURN_ENABLE else 'しない'}(最大 {TURN_MAX}rad/s) "
                            f"おさんぽの行き先 {'LLM(' + WALK_LLM_MODEL + ')' if WALK_LLM else '決まりごと'} "
-                           f"フォローで塞がった・見失ったとき {'LLM' if FOLLOW_LLM else '決まりごと'}")
+                           f"フォローで塞がった・見失ったとき {'LLM' if FOLLOW_LLM else '決まりごと'} "
+                           f"LiDAR の安全装置 {'する' if LIDAR_GUARD else 'しない'}(台車 {ROBOT_LENGTH}x{ROBOT_WIDTH}m、"
+                           f"止めるすき間 前{LIDAR_STOP_FRONT} 後{LIDAR_STOP_BACK} 横{LIDAR_STOP_SIDE}m)")
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, Exception):
